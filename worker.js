@@ -60,7 +60,11 @@ const CPU_SCALE_STEP = Math.max(1, parseInt(process.env.CPU_SCALE_STEP, 10) || 2
 
 const POLL_INTERVAL_MS = (parseInt(process.env.POLL_INTERVAL_SECONDS, 10) || 5) * 1000;
 const MAX_EMPTY_POLLS = parseInt(process.env.MAX_EMPTY_POLLS, 10) || 3;
-const MAX_JOB_SECONDS = parseInt(process.env.MAX_JOB_SECONDS, 10) || 1800;
+// Watchdog ceiling for a single ffmpeg run. This must sit well above the real
+// worst-case encode time: minterpolate on a long clip can legitimately run for
+// tens of minutes, and the old 1800s value fired mid-encode, orphaned ffmpeg
+// and sank the job. 24 hours is a runaway guard, not a performance target.
+const MAX_JOB_SECONDS = parseInt(process.env.MAX_JOB_SECONDS, 10) || 86400;
 const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg';
 
 const WORK_DIR = process.env.WORK_DIR || '/tmp/interpolator';
