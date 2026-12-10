@@ -66,6 +66,7 @@ const MAX_EMPTY_POLLS = parseInt(process.env.MAX_EMPTY_POLLS, 10) || 3;
 // and sank the job. 24 hours is a runaway guard, not a performance target.
 const MAX_JOB_SECONDS = parseInt(process.env.MAX_JOB_SECONDS, 10) || 86400;
 const FFMPEG_BIN = process.env.FFMPEG_BIN || 'ffmpeg';
+const STDERR_MAX_CHARS = 4000;   // tail of ffmpeg stderr kept for error reports
 
 const WORK_DIR = process.env.WORK_DIR || '/tmp/interpolator';
 const STATS_FILE = '/tmp/worker_stats.json';
@@ -363,7 +364,7 @@ const run_ffmpeg_interpolation = (input_path, output_path, job_id, slot_num) => 
     const args = [
       '-y',
       '-hide_banner',
-      '-loglevel', 'error',
+      '-loglevel', 'warning',
       '-progress', 'pipe:1',
       '-nostats',
       '-i', input_path,
@@ -376,11 +377,28 @@ const run_ffmpeg_interpolation = (input_path, output_path, job_id, slot_num) => 
       output_path,
     ];
 
-    const child = spawn(FFMPEG_BIN, args);
+    // detached: true puts ffmpeg in its own process group so we can kill the
+    // whole group. A plain child.kill() only signals the direct child: if
+    // FFMPEG_BIN is ever a wrapper script (or ffmpeg spawns helpers), the real
+    // encoder is orphaned and keeps writing the output file while we believe
+    // the job is dead. -pid targets the group; the fallback covers platforms
+    // where the group call is unsupported.
+    const child = spawn(FFMPEG_BIN, args, { detached: true });
     let stderr_data = '';
+    let stderr_bytes = 0;
+    let killed_by_watchdog = false;
+
+    const kill_tree = (sig) => {
+      try {
+        process.kill(-child.pid, sig);
+      } catch (_) {
+        try { child.kill(sig); } catch (_) {}
+      }
+    };
 
     const watchdog = setTimeout(() => {
-      child.kill('SIGKILL');
+      killed_by_watchdog = true;
+      kill_tree('SIGKILL');
       active_progress_map.delete(job_id);
       reject(new Error(`FFmpeg timed out after ${MAX_JOB_SECONDS}s`));
     }, MAX_JOB_SECONDS * 1000);
@@ -400,24 +418,63 @@ const run_ffmpeg_interpolation = (input_path, output_path, job_id, slot_num) => 
     });
 
     child.stderr.on('data', (chunk) => {
+      stderr_bytes += chunk.length;
+      // Keep the tail bounded so a chatty failure cannot balloon worker memory.
+      // ffmpeg's useful diagnostics (the actual cause) are the last lines.
       stderr_data += chunk.toString();
+      if (stderr_data.length > STDERR_MAX_CHARS) {
+        stderr_data = stderr_data.slice(-STDERR_MAX_CHARS);
+      }
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(watchdog);
       active_progress_map.delete(job_id);
 
       if (code === 0) {
         resolve();
-      } else {
-        reject(new Error(`FFmpeg error (${code}): ${stderr_data.trim()}`));
+        return;
       }
+
+      // Build a diagnostic that says WHAT happened, not just "null".
+      // code === null means the child died from a signal (SIGKILL from the
+      // watchdog, SIGKILL from the OOM killer, SIGTERM from shutdown, ...).
+      // Previously only `code` was reported, so every signal death surfaced as
+      // "FFmpeg error (null):" with no cause and no reason.
+      const reason = killed_by_watchdog
+        ? `watchdog kill after ${MAX_JOB_SECONDS}s`
+        : code !== null
+          ? `exit code ${code}`
+          : `signal ${signal || 'unknown'}`;
+
+      // SIGKILL (signal 9) is almost always the kernel OOM killer on this box;
+      // ffmpeg gets no chance to print anything, which is why stderr is empty.
+      const hint = signal === 'SIGKILL' && !killed_by_watchdog
+        ? ' (SIGKILL: most likely OOM killed - check dmesg for "Out of memory" and the slot/RAM budget)'
+        : signal === 'SIGTERM'
+          ? ' (SIGTERM: worker shutting down)'
+          : '';
+
+      const stderr_tail = stderr_data.trim();
+      const detail = stderr_tail
+        ? `\n--- ffmpeg stderr (last ${stderr_bytes} bytes) ---\n${stderr_tail}`
+        : `\n(ffmpeg produced no stderr; ${stderr_bytes} bytes captured)`;
+
+      reject(new Error(
+        `FFmpeg failed [${reason}]${hint} ` +
+        `input=${input_path} output=${output_path}${detail}`
+      ));
     });
 
     child.on('error', (err) => {
       clearTimeout(watchdog);
       active_progress_map.delete(job_id);
-      reject(err);
+      // 'error' fires when ffmpeg could not even be spawned (ENOENT, EACCES,
+      // ENOMEM). That is a infra problem, not a bad input file, so say which.
+      reject(new Error(
+        `FFmpeg spawn failed [${err.code || 'unknown'}]: ${err.message} ` +
+        `(binary=${FFMPEG_BIN} input=${input_path})`
+      ));
     });
   });
 };
@@ -551,19 +608,27 @@ const main = async () => {
   await mkdir(WORK_DIR, { recursive: true });
   await sync_stats_file();
 
-  let empty_poll_count = 0;
+  // Idle budget is measured in WALL-CLOCK SECONDS, not loop iterations.
+  // Previously this counted iterations of a loop that sleeps 500ms and fired at
+  // MAX_EMPTY_POLLS * 6, so MAX_EMPTY_POLLS=10 (documented as ~60 min) actually
+  // exited after ~30s. Idle-shutdown on a rented box is expensive either way, so
+  // make the unit explicit and derivable: MAX_EMPTY_POLLS * 3 seconds.
+  const IDLE_TIMEOUT_SECONDS = MAX_EMPTY_POLLS * POLL_INTERVAL_MS / 1000 * 6;
+  let idle_since_ms = null;
 
   while (!is_shutting_down) {
     // Hold if active compute slots match target or no jobs downloaded yet
     if (active_job_promises.size >= current_target_concurrency || free_slots.length === 0 || download_queue.length === 0) {
       if (active_job_promises.size === 0 && download_queue.length === 0) {
-        empty_poll_count++;
-        if (empty_poll_count >= MAX_EMPTY_POLLS * 6) {
-          console.log('[worker] Queue dry. Inactivity limit reached. Shutting down...');
+        if (idle_since_ms === null) idle_since_ms = Date.now();
+        if (Date.now() - idle_since_ms >= IDLE_TIMEOUT_SECONDS * 1000) {
+          console.log(
+            `[worker] Queue dry for ${IDLE_TIMEOUT_SECONDS}s. Inactivity limit reached. Shutting down...`
+          );
           break;
         }
       } else {
-        empty_poll_count = 0;
+        idle_since_ms = null;
       }
 
       await Promise.race([
@@ -573,7 +638,7 @@ const main = async () => {
       continue;
     }
 
-    empty_poll_count = 0;
+    idle_since_ms = null;
     const { job_data, local_input_path } = download_queue.shift();
     const slot_num = free_slots.shift();
 
