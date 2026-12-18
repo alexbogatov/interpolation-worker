@@ -233,6 +233,24 @@ const get_api_headers = () => ({
   'content-type': 'application/json',
 });
 
+// Flatten a fetch failure's `cause` chain into one readable string. Node's
+// fetch reports "fetch failed" for every network-level error and hides the
+// real reason (ENOTFOUND, ECONNREFUSED, ETIMEDOUT, TLS, ...) in err.cause.
+const describe_cause = (err) => {
+  const parts = [];
+  let current = err?.cause;
+  const seen = new Set();
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const code = current.code || current.errno || '';
+    const cname = current.name || 'Error';
+    const detail = current.message || current.syscall || '';
+    parts.push(`${cname}${code ? `(${code})` : ''}${detail ? `: ${detail}` : ''}`);
+    current = current.cause;
+  }
+  return parts.length > 0 ? parts.join(' <- ') : 'none';
+};
+
 const sync_stats_file = async () => {
   try {
     const stats = {
@@ -267,15 +285,25 @@ const poll_for_job = async () => {
 
     return await response.json();
   } catch (err) {
-    console.error('[api] Poll error:', err.message);
+    // Undici collapses DNS/socket/TLS failures to "fetch failed"; the actual
+    // cause (ENOTFOUND, ECONNREFUSED, ETIMEDOUT, ...) is only in err.cause.
+    // Log it plus the request context so this is debuggable from the tail
+    // alone. There is no job_id here: the poll is what discovers jobs, so the
+    // identifying fields are the machine, session, model and endpoint.
+    console.error(
+      `[api] Poll error: ${err?.message || err} | cause=${describe_cause(err)} | ` +
+      `job_id=none scope=poll endpoint=${url} ` +
+      `machine_id=${MACHINE_ID} session_id=${WORKER_SESSION_ID || 'unset'} ` +
+      `job_type=${JOB_TYPE} models=${MODEL}`
+    );
     return null;
   }
 };
 
 const complete_job = async (job_id, output_url, generation_time_sec) => {
+  const url = `${API_BASE_URL}/v1/worker/complete`;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const url = `${API_BASE_URL}/v1/worker/complete`;
       const response = await fetch(url, {
         method: 'POST',
         headers: get_api_headers(),
@@ -294,7 +322,11 @@ const complete_job = async (job_id, output_url, generation_time_sec) => {
 
       return await response.json();
     } catch (err) {
-      console.error(`[api] Complete attempt ${attempt} failed: ${err.message}`);
+      console.error(
+        `[api] Complete attempt ${attempt} failed: ${err?.message || err} | ` +
+        `cause=${describe_cause(err)} | job_id=${job_id} scope=complete endpoint=${url} ` +
+        `machine_id=${MACHINE_ID} session_id=${WORKER_SESSION_ID || 'unset'}`
+      );
       if (attempt < 3) await sleep(2000);
     }
   }
@@ -313,7 +345,11 @@ const fail_job = async (job_id, error_message) => {
       }),
     });
   } catch (err) {
-    console.error('[api] Fail report error:', err.message);
+    console.error(
+      `[api] Fail report error: ${err?.message || err} | cause=${describe_cause(err)} | ` +
+      `job_id=${job_id} scope=fail endpoint=${url} ` +
+      `machine_id=${MACHINE_ID} session_id=${WORKER_SESSION_ID || 'unset'}`
+    );
   }
 };
 
