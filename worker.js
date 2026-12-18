@@ -585,7 +585,7 @@ const run_ffmpeg_interpolation = (input_path, output_path, job_id, slot_num) => 
       await fail_job(job_id, err.message);
 
       if (consecutive_failures >= 50) {
-        console.error('[worker] FATAL: 50 consecutive failures. Exiting.');
+        console.error('[worker] FATAL: 50 consecutive upload failures. Exiting.');
         process.exit(1);
       }
     } finally {
@@ -618,7 +618,9 @@ const process_job_compute = async (job_data, input_path, slot_num) => {
     });
   } catch (err) {
     console.error(`[worker] Job [${job_id}] failed compute:`, err.message);
-    consecutive_failures++;
+    // A bad input file is NOT a reason to quit. Do NOT touch the upload
+    // circuit breaker here: a burst of corrupt/empty inputs used to push
+    // consecutive_failures to 50 and kill the whole worker.
     await fail_job(job_id, err.message);
     try { await unlink(output_path); } catch (_) {}
   } finally {
@@ -719,6 +721,16 @@ const handle_exit = async () => {
 
 process.on('SIGINT', handle_exit);
 process.on('SIGTERM', handle_exit);
+
+// A stray async error must not take the whole worker down - log it and keep
+// serving. Only a deliberate shutdown or a broken API (50 upload failures)
+// should stop the process.
+process.on('unhandledRejection', (reason) => {
+  console.error('[worker] Unhandled promise rejection (continuing):', reason?.stack || reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[worker] Uncaught exception (continuing):', err?.stack || err);
+});
 
 main().catch((err) => {
   console.error('[worker] Unhandled fatal exception:', err);
